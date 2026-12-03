@@ -1,10 +1,11 @@
 name: site
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       force_forecast: { description: "force (1/0)", default: "0" }
+      cron: { description: "timed run (1/0)", default: "0" }
 permissions:
   contents: read
 concurrency: { group: site, cancel-in-progress: false }
@@ -22,7 +23,7 @@ jobs:
       - name: Run
         env:
           PUSH_URL: https://x-access-token:${{ secrets.NEXT72H_TOKEN }}@github.com/ahmadkdabbour88/next72h.git
-          EVENT: ${{ github.event_name }}
+          EVENT: ${{ github.event.inputs.cron == '1' && 'schedule' || github.event_name }}
           FORCE_FORECAST: ${{ github.event.inputs.force_forecast == '1' && '1' || '' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
