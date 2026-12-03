@@ -1,0 +1,45 @@
+name: video
+on:
+  workflow_dispatch:
+    inputs:
+      mode: { description: "job", default: "tiko" }
+      gold: { description: "variant", default: "" }
+      custom: { description: "input file", default: "" }
+      preset: { description: "preset", default: "" }
+      style: { description: "style", default: "" }
+      upload: { description: "upload (1/0)", default: "0" }
+      only: { description: "only", default: "" }
+permissions:
+  contents: read
+concurrency: { group: "video-${{ inputs.mode }}-${{ inputs.gold }}-${{ inputs.custom }}-${{ inputs.preset }}", cancel-in-progress: false }
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ahmadkdabbour88/next72h
+          token: ${{ secrets.NEXT72H_TOKEN }}
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.11" }
+      - name: Run
+        env:
+          PUSH_URL: https://x-access-token:${{ secrets.NEXT72H_TOKEN }}@github.com/ahmadkdabbour88/next72h.git
+          MODE: ${{ inputs.mode }}
+          GOLD_MODE: ${{ inputs.gold }}
+          TIKO_CUSTOM: ${{ inputs.custom }}
+          TIKO_PRESET: ${{ inputs.preset }}
+          TIKO_STYLE: ${{ inputs.style }}
+          SHORTS_UPLOAD: ${{ inputs.upload }}
+          SHORTS_ONLY: ${{ inputs.only }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bash ci/video.sh
