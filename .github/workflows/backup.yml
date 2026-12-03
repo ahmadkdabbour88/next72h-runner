@@ -1,0 +1,30 @@
+name: backup
+# Once a week: a full copy of the private repository (all branches, all history) is pushed to a second,
+# private home outside GitHub, so one suspended account cannot lose the work.
+on:
+  schedule:
+    - cron: "41 2 * * 0"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: { group: backup, cancel-in-progress: false }
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Copy
+        env:
+          SRC: https://x-access-token:${{ secrets.NEXT72H_TOKEN }}@github.com/ahmadkdabbour88/next72h.git
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_REPO: ${{ secrets.GITLAB_REPO }}
+        run: |
+          set -u
+          [ -n "$GITLAB_TOKEN" ] && [ -n "$GITLAB_REPO" ] || { echo "backup home not set up yet"; exit 1; }
+          git clone -q --mirror "$SRC" repo > /dev/null 2>&1 || { echo "could not read the source"; exit 1; }
+          cd repo
+          # the main branch always; the video result branches too when they fit (they are big and replaceable)
+          git push -q --force "https://oauth2:${GITLAB_TOKEN}@gitlab.com/${GITLAB_REPO}.git" "refs/heads/main:refs/heads/main" > /dev/null 2>&1 \
+            && echo "main branch backed up" || { echo "backup of main FAILED"; exit 1; }
+          git push -q --force --all "https://oauth2:${GITLAB_TOKEN}@gitlab.com/${GITLAB_REPO}.git" > /dev/null 2>&1 \
+            && echo "all branches backed up" || echo "other branches not copied (size); main is safe"
