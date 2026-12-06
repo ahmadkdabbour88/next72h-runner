@@ -1,0 +1,170 @@
+name: archive
+# Phase 1.5 (proposed, NOT added anywhere yet). Manual runs only: no schedule, the timetable does not change.
+#
+#   job                                 | effect on the REAL archive (next72h-archive)
+#   ------------------------------------+---------------------------------------------------------------
+#   verify  (read only)                 | reads only. Writes nothing anywhere.
+#   check   (WRITES)                    | creates ONE new branch checks/token/<id> + ONE new ledger entry
+#   snapshot (WRITES)                   | adds new snapshot branches + a manifest + a ledger entry.
+#                                       | --skip-recorded only avoids copying commits already archived;
+#                                       | it still ADDS data whenever next72h has anything new.
+#
+# Writing jobs (check, snapshot) also need the field "confirm" set to exactly WRITE; otherwise the run stops
+# before any key is used. Nothing is ever overwritten or deleted: the archive only accepts additions.
+# The public log shows only step results and counts: never file contents, never keys.
+#
+# Pinned code: only the reviewed commit runs. The branch tip must be exactly ARCHIVE_CODE_COMMIT and ci/archive.py must
+# have exactly ARCHIVE_PY_SHA256; otherwise the run stops before any archive key is handed to any step.
+# Approving a newer version = review it, then change these two values (a change to this file, which needs approval).
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "verify = read only | check = WRITES a test branch + ledger entry | snapshot = WRITES new data"
+        type: choice
+        options: [verify, check, snapshot]
+        default: verify
+      confirm:
+        description: "Only for check / snapshot: type WRITE to allow adding to the real archive. Leave empty for verify."
+        type: string
+        default: ""
+      token:
+        description: "Archive key to use (no fallback: if the chosen secret is missing or empty, the run stops)"
+        type: choice
+        options: [ARCHIVE_TOKEN, ARCHIVE_TOKEN_NEW]
+        default: ARCHIVE_TOKEN
+      ref:
+        description: "Branch of next72h holding ci/archive.py (main is added only after the merge is approved)"
+        type: choice
+        options: [phase-1.5-archive-hardening]
+        default: phase-1.5-archive-hardening
+permissions: {}                  # the workflow's own GITHUB_TOKEN gets no permission at all
+concurrency: { group: archive, cancel-in-progress: false }
+env:
+  ARCHIVE_CODE_COMMIT: c56d85839c31ca4febf89d30106e58e05b55c604                       # reviewed commit (approved 6 Dec 2026)
+  ARCHIVE_PY_SHA256: 3901532847d024c0d8e8e984fe39db6678794c1a82a1cc54fd5fe6fd314020a3  # sha256 of ci/archive.py in that commit
+  # every git call ignores the runner's system and user git settings
+  GIT_CONFIG_NOSYSTEM: "1"
+  GIT_CONFIG_GLOBAL: /dev/null
+  GIT_TERMINAL_PROMPT: "0"
+  GIT_LFS_SKIP_SMUDGE: "1"
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Step 1 — no key. Accepts only the approved values; writing jobs need confirm=WRITE.
+      - name: Accept only the approved choices
+        env:
+          JOB: ${{ inputs.job }}
+          CONFIRM: ${{ inputs.confirm }}
+          TOKEN_NAME: ${{ inputs.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          case "$JOB" in
+            verify) echo "verify: read only, nothing will be written" ;;
+            check|snapshot)
+              [ "$CONFIRM" = "WRITE" ] || { echo "$JOB adds data to the real archive: type WRITE in 'confirm' to run it. Stopping."; exit 1; }
+              echo "$JOB: WILL ADD to the real archive (confirmed)" ;;
+            *) echo "job not allowed"; exit 1 ;;
+          esac
+          case "$TOKEN_NAME" in ARCHIVE_TOKEN|ARCHIVE_TOKEN_NEW) ;; *) echo "token not allowed"; exit 1 ;; esac
+          case "$REF" in phase-1.5-archive-hardening) ;; *) echo "ref not allowed"; exit 1 ;; esac
+
+      # Step 2 — the ONLY step that sees NEXT72H_READ_TOKEN (read-only key for next72h). It runs no code from any
+      # repository: only git. The key goes to git as an HTTP header held in environment variables, scoped to the
+      # next72h URL; it is never in a URL, an argument or a file. No actions/checkout (no key left in .git/config).
+      #   - always: fetches the chosen branch, REFUSES it unless its tip is exactly ARCHIVE_CODE_COMMIT, exports that
+      #     commit's files to ./code (git archive: no hooks, no filters) and REFUSES unless ci/archive.py has ARCHIVE_PY_SHA256
+      #   - snapshot only: also a full mirror copy of next72h to /tmp/src.git
+      # At the end it searches every file it wrote for the key (plain and base64) and for stored credentials.
+      - name: Read next72h (read-only key, no repository code)
+        env:
+          READ_TOKEN: ${{ secrets.NEXT72H_READ_TOKEN }}
+          JOB: ${{ inputs.job }}
+          REF: ${{ inputs.ref }}
+          SRC_URL: https://github.com/ahmadkdabbour88/next72h.git
+        run: |
+          set -u
+          [ -n "$READ_TOKEN" ] || { echo "the secret NEXT72H_READ_TOKEN is missing or empty: stopping"; exit 1; }
+          R64=$(printf 'x-access-token:%s' "$READ_TOKEN" | base64 -w0); echo "::add-mask::$R64"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$SRC_URL.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $R64"
+          git clone -q --bare --depth 1 --single-branch --branch "$REF" "$SRC_URL" /tmp/code.git > /dev/null 2>&1 \
+            || { echo "could not read branch $REF of next72h"; exit 1; }
+          GOT=$(git --git-dir /tmp/code.git rev-parse --verify -q "refs/heads/$REF^{commit}" || true)
+          if [ "$GOT" != "$ARCHIVE_CODE_COMMIT" ]; then
+            echo "branch $REF is at ${GOT:-nothing}, not the approved commit $ARCHIVE_CODE_COMMIT: stopping"
+            rm -rf /tmp/code.git; exit 1
+          fi
+          if [ "$JOB" = snapshot ]; then
+            git clone -q --mirror "$SRC_URL" /tmp/src.git > /dev/null 2>&1 || { echo "could not copy next72h"; exit 1; }
+          fi
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+          mkdir -p code && git --git-dir /tmp/code.git archive "$ARCHIVE_CODE_COMMIT" | tar -x -C code
+          [ -f code/ci/archive.py ] || { echo "ci/archive.py not found in the approved commit"; exit 1; }
+          PY_SHA=$(sha256sum code/ci/archive.py | cut -d' ' -f1)
+          if [ "$PY_SHA" != "$ARCHIVE_PY_SHA256" ]; then
+            echo "ci/archive.py sha256 is $PY_SHA, not the approved $ARCHIVE_PY_SHA256: stopping"
+            rm -rf /tmp/code.git /tmp/src.git "$GITHUB_WORKSPACE/code"; exit 1
+          fi
+          # proof that the key was stored nowhere
+          found=0
+          for d in /tmp/code.git /tmp/src.git "$GITHUB_WORKSPACE/code"; do
+            [ -e "$d" ] || continue
+            grep -rqF -e "$READ_TOKEN" -e "$R64" "$d" 2>/dev/null && found=1
+            [ -d "$d/refs" ] && git --git-dir "$d" config --local --get-regexp 'extraheader|credential|url\..*insteadof' > /dev/null && found=1
+          done
+          # the key is no longer needed: remove it (and its base64 form) from this step's environment now
+          unset READ_TOKEN R64
+          if [ -n "${READ_TOKEN+x}${R64+x}" ]; then echo "the key is still in the environment: stopping"; exit 1; fi
+          if [ $found = 1 ]; then
+            echo "credential found in a copy: stopping"; rm -rf /tmp/code.git /tmp/src.git "$GITHUB_WORKSPACE/code"; exit 1
+          fi
+          rm -rf /tmp/code.git
+          echo "approved code ready: commit $ARCHIVE_CODE_COMMIT, ci/archive.py sha256 $ARCHIVE_PY_SHA256; no credential stored in any copy"
+          [ -d /tmp/src.git ] && echo "next72h copied: $(git --git-dir /tmp/src.git for-each-ref refs/heads | wc -l) branches; remote URL: $(git --git-dir /tmp/src.git config remote.origin.url)"
+          exit 0
+
+      # Step 3 — runs ci/archive.py. It starts only if step 2 passed (the commit and the file hash were verified there).
+      # It never receives NEXT72H_READ_TOKEN (or any next72h key). It receives only the archive secret that was chosen;
+      # the other one is not even passed in. No fallback. Before using the key it checks the file hash once more, and
+      # runs Python in isolated mode (-I): nothing is imported from the repository or the working folder.
+      - name: Run
+        working-directory: code
+        env:
+          TOKEN_NAME: ${{ inputs.token }}
+          T_CURRENT: ${{ inputs.token == 'ARCHIVE_TOKEN' && secrets.ARCHIVE_TOKEN || '' }}
+          T_NEW: ${{ inputs.token == 'ARCHIVE_TOKEN_NEW' && secrets.ARCHIVE_TOKEN_NEW || '' }}
+          JOB: ${{ inputs.job }}
+        run: |
+          set -u
+          PY_SHA=$(sha256sum ci/archive.py | cut -d' ' -f1)
+          [ "$PY_SHA" = "$ARCHIVE_PY_SHA256" ] || { echo "ci/archive.py changed after verification: stopping, key not used"; exit 1; }
+          case "$TOKEN_NAME" in
+            ARCHIVE_TOKEN)     T="$T_CURRENT" ;;
+            ARCHIVE_TOKEN_NEW) T="$T_NEW" ;;
+            *) echo "token not allowed"; exit 1 ;;
+          esac
+          unset T_CURRENT T_NEW
+          [ -n "$T" ] || { echo "the secret $TOKEN_NAME is missing or empty: stopping (no other key is used)"; exit 1; }
+          export ARCHIVE_TOKEN="$T"; unset T
+          mask() { sed -E 's/(github_pat_|ghp_|gho_|ghs_)[A-Za-z0-9_]+/***/g; s/(x-access-token:)[^@ ]*/\1***/g; s/(authorization: *[a-z]+ +)[a-z0-9+\/=]+/\1***/Ig'; }
+          why() { echo "reason: $(grep -v '^[[:space:]]*$' /tmp/out | tail -n 1 | mask | cut -c1-200)"; }
+          # the archive key travels only as an HTTP header held in environment variables (see ci/archive.py)
+          rc=0
+          A64=$(printf 'x-access-token:%s' "$ARCHIVE_TOKEN" | base64 -w0); echo "::add-mask::$A64"
+          case "$JOB" in
+            verify)
+              python3 -I ci/archive.py --work /tmp/aw verify --deep > /tmp/out 2>&1 || rc=$?
+              grep -E "^verify:" /tmp/out | mask; echo "problems: $(grep -c PROBLEM /tmp/out)"
+              [ $rc = 0 ] || { echo "verify found problems (details are in the archive check, not in this public log)"; exit 1; } ;;
+            check)
+              python3 -I ci/archive.py --work /tmp/aw selfcheck > /tmp/out 2>&1 || rc=$?
+              grep -E "^  step |^token ok" /tmp/out | mask
+              [ $rc = 0 ] || { echo "token check FAILED"; why; exit 1; } ;;
+            snapshot)
+              [ -d /tmp/src.git ] || { echo "the copy of next72h is missing"; exit 1; }
+              python3 -I ci/archive.py --work /tmp/aw snapshot --src /tmp/src.git --name next72h --label manual --skip-recorded > /tmp/out 2>&1 \
+                && tail -n 1 /tmp/out | mask | sed -E 's/[0-9a-f]{12}\)/…)/' \
+                || { echo "snapshot FAILED"; why; exit 1; } ;;
+          esac
