@@ -19,11 +19,12 @@ jobs:
         with:
           repository: ahmadkdabbour88/next72h
           token: ${{ secrets.NEXT72H_TOKEN }}
+          persist-credentials: false        # S1a: the token is not left in .git/config for the bot to read
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with: { python-version: "3.12" }
       - name: Run
         env:
-          PUSH_URL: https://x-access-token:${{ secrets.NEXT72H_TOKEN }}@github.com/ahmadkdabbour88/next72h.git
+          PUSH_TOKEN: ${{ secrets.NEXT72H_TOKEN }}     # S1a: ci/update.sh keeps it out of the bot's environment
           EVENT: ${{ github.event.inputs.cron == '1' && 'schedule' || github.event_name }}
           FORCE_FORECAST: ${{ github.event.inputs.force_forecast == '1' && '1' || '' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -45,8 +46,6 @@ jobs:
           CF_KV_TOKEN: ${{ secrets.CF_KV_TOKEN }}
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
           CF_BEACON_TOKEN: ${{ secrets.CF_BEACON_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT: ${{ vars.TELEGRAM_CHAT }}
           AI_PROVIDER: ${{ vars.AI_PROVIDER }}
           AI_MODEL: ${{ vars.AI_MODEL }}
           FORECAST_EVERY_H: ${{ vars.FORECAST_EVERY_H }}
