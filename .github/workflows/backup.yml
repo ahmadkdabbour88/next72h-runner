@@ -1,6 +1,11 @@
 name: backup
-# Once a week: a full copy of the private repository (all branches, all history) is pushed to a second,
-# private home outside GitHub, so one suspended account cannot lose the work.
+# Once a week: a copy of the private repository (all branches, all history) is pushed to a second, private home
+# outside GitHub, so one suspended account cannot lose the work. The rules are in ci/backup.sh: main is never
+# force-pushed, every run adds a dated tag (never moved), only the branches the code itself rebuilds may be replaced,
+# nothing is deleted on GitLab, and a ref that did not arrive makes the run fail.
+# S3: nothing becomes reachable on GitLab without passing the secret check (ci/secretscan.py), in one atomic push.
+# D17-A: the keys live in the GitHub environment "backup" (restricted to main), not at repository level; GitHub is
+# read with a READ-ONLY token. P-1: the two scripts that receive the keys must have exactly the hashes below.
 on:
   schedule:
     - cron: "41 2 * * 0"
@@ -11,20 +16,24 @@ concurrency: { group: backup, cancel-in-progress: false }
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # R4-8 (item 5): 60, not 30. The first copy to an empty GitLab project took 1,010 s (about 17 minutes) on the real
+    # data on a local machine (14,548 places checked); a hosted runner is slower and the data grows every day.
+    timeout-minutes: 60
+    environment: backup
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false        # this repository's own token is not kept in .git/config
+      - name: Verify the code that will receive the keys (no keys in this step)
+        run: |
+          printf '%s  %s\n' \
+            2c3891e582d66002253ecbe858df9888aea2a2b1fa6f2c2897abcd3267dd69ab ci/backup.sh \
+            1f4b5f17e9f92b6f501c1baee8cd9f2d645bdd36ab4c6a0bd7c90b4b6dfdb546 ci/secretscan.py \
+            9aa430b1778c3e63d7aa5413f075985aeaaa48fe4191ed248e428ea896b7ab42 ci/backup-allow.tsv | sha256sum --check --strict
       - name: Copy
         env:
-          SRC: https://x-access-token:${{ secrets.NEXT72H_TOKEN }}@github.com/ahmadkdabbour88/next72h.git
+          SRC_TOKEN: ${{ secrets.NEXT72H_READ_TOKEN }}
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
-          GITLAB_REPO: ${{ secrets.GITLAB_REPO }}
-        run: |
-          set -u
-          [ -n "$GITLAB_TOKEN" ] && [ -n "$GITLAB_REPO" ] || { echo "backup home not set up yet"; exit 1; }
-          git clone -q --mirror "$SRC" repo > /dev/null 2>&1 || { echo "could not read the source"; exit 1; }
-          cd repo
-          # the main branch always; the video result branches too when they fit (they are big and replaceable)
-          git push -q --force "https://oauth2:${GITLAB_TOKEN}@gitlab.com/${GITLAB_REPO}.git" "refs/heads/main:refs/heads/main" > /dev/null 2>&1 \
-            && echo "main branch backed up" || { echo "backup of main FAILED"; exit 1; }
-          git push -q --force --all "https://oauth2:${GITLAB_TOKEN}@gitlab.com/${GITLAB_REPO}.git" > /dev/null 2>&1 \
-            && echo "all branches backed up" || echo "other branches not copied (size); main is safe"
+          GITLAB_REPO: ${{ vars.GITLAB_REPO }}
+          BACKUP_MIN_FREE_MB: "2048"        # R4-8: below this, nothing starts (the scan also checks its own need)
+        run: bash ci/backup.sh

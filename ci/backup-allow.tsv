@@ -1,0 +1,15 @@
+# Reviewed backup allow-list (R3-1). Each line exempts ONE exact blob from the backup's secret check: its git id,
+# the sha256 of its content and the path it was found at must all match, or the object is checked as usual.
+# Every entry was looked at by hand on 2026-12-09: fixture tokens that are not real, or URL templates with no value.
+# Adding a line is a security decision: review the blob, then re-pin this file's sha256 in backup.yml.
+# oid	sha256	path	reason
+f646efb7b65c08e02104a3fe2fabb8397da38a0f	50d7c5a4257d18b5a223d72b2e6b14bec45166d2f8ba12e013f4a11906e2db66	.github/workflows/shorts.yml	URL template ${...} (workflow removed 2026-12-09)
+14124b8abc313526ca86a916b7a4d6cd419fc644	160116f26b648860c77c006a3dbeb9268561025997952f1fac368635b461a55f	ci/archive.py	URL template f"...{tok}..." (code builds the URL at run time)
+53504d431a27c5b34720aa7099afa0540e2d3afc	76a0e6617e4ec9b402c35ea163799e1ea8d95a805724404f98a54841c135da91	ci/archive.py	URL template f"...{tok}..." (code builds the URL at run time)
+5ae9810b6202111c73d700b37fd8b1f5b86ddae9	410712933786f89f6566cdd20e6bf7e7f105f0786e2e6258596b2c53da3f936e	tests/ci/lib.sh	test fixture token (fake, pattern-shaped) and URL template with ${...}
+e5867d01f573113f13226e2cbeab56b0f735e912	ff43eb7c672c34ae0a02d23ad7ad98f00338857f865186b568d299bb397a487a	tests/ci/lib.sh	test fixture token (fake, pattern-shaped) and URL template with ${...}
+032dc07977393845adccb9f49c6151a905ec92ab	f980199b1c37884f0ef2efbdb682445227cf59abd2185ee67b16fc0150c70714	tests/ci/run_tests.sh	test fixture tokens (fake, pattern-shaped)
+47efa8920615fae31b181c37ad1a9de6a6c53b95	a3d7bfc624ad28fd4d36a1bbec34bcf4d30be1959932826445a63c70ab82fb07	tests/ci/run_tests.sh	test fixture tokens (fake, pattern-shaped)
+7ed546b29d0bbf98cc930660d9a24535a4d30f19	58b317aaf655dfdfe6a11874c9ac539f187ff8e3b9b716a169400b31c852d633	tests/ci/run_tests.sh	test fixture tokens (fake, pattern-shaped)
+aa41a283d7af15bb661c02c9e40f83bd027c2943	2130e6e91c2dec2017e4ded922e074368eaada885b404fde5b403c85136d4c43	tests/ci/test_runlog.py	URL templates {GH_FINE}/{GL_PAT} in a scanner test (values built from fixtures)
+da631ee8921906c7b87f1486ba7dc2e41569afa9	723609e84d81ded05d954f77ef8e3b17c81ec18799b75e5280e5de2ffeae3893	tests/ci/test_video.sh	test fixture token (fake, pattern-shaped)
