@@ -1,0 +1,63 @@
+name: tests
+# R4-9 (phase 1), manual only. ShellCheck and the local test suites of both repositories, on GitHub's own machine (the
+# sandbox where they were written had no ShellCheck). No write token, no service key: next72h is only read, with the
+# read-only token, at the ref given. Nothing is installed but ShellCheck's own image copy; no repository is changed.
+on:
+  workflow_dispatch:
+    inputs:
+      next72h_ref: { description: "next72h branch to test", default: "main" }
+permissions: {}
+concurrency: { group: tests, cancel-in-progress: false }
+jobs:
+  tests:
+    # R4-11 (option B): a branch other than main is read from the temporary test repository, with the test read token of
+    # environment video-test-read (test branches only); main from next72h, environment read-main (no secret of its own)
+    environment: ${{ inputs.next72h_ref == 'main' && 'read-main' || 'video-test-read' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: runner
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ inputs.next72h_ref == 'main' && 'ahmadkdabbour88/next72h' || 'ahmadkdabbour88/next72h-r410-test' }}   # R4-11
+          ref: ${{ inputs.next72h_ref }}
+          token: ${{ inputs.next72h_ref == 'main' && secrets.NEXT72H_READ_TOKEN || secrets.N72T_READ_TOKEN }}   # read-only
+          path: n72
+          persist-credentials: false
+      - name: ShellCheck
+        run: |
+          set -u
+          shellcheck --version | head -2
+          files=$(ls runner/ci/*.sh n72/ci/*.sh runner/tests/*/*.sh n72/tests/ci/*.sh 2>/dev/null)
+          echo "== errors (fail the run)"; shellcheck -S error $files; rc=$?
+          echo "== warnings (listed for review, do not fail the run)"; shellcheck -S warning -f gcc $files | tail -200 || true
+          exit $rc
+      - name: Python syntax
+        run: find runner n72 -name '*.py' -not -path '*/.git/*' -print0 | PYTHONPYCACHEPREFIX=/tmp/pyc xargs -0 -n50 python3 -m py_compile
+      - name: Suites
+        env:
+          NEXT72H_DIR: ${{ github.workspace }}/n72
+          NEXT72H_RUNNER_DIR: ${{ github.workspace }}/runner
+          RUNNER_DIR: ${{ github.workspace }}/runner
+        run: |
+          set -u; fail=0
+          t() { echo "::group::$1"; shift; "$@" || fail=1; echo "::endgroup::"; }
+          cmp runner/ci/artifact.py n72/ci/artifact.py && cmp runner/ci/fetchmodels.py n72/ci/fetchmodels.py || fail=1
+          cd n72
+          t run_tests bash tests/ci/run_tests.sh
+          t test_video bash tests/ci/test_video.sh
+          for f in test_artifact.py test_runlog.py test_secretscan.py test_secretscan_1b.py test_maskreg.py test_d14.py test_inventory.py; do
+            t "$f" python3 -I "tests/ci/$f"; done
+          cd ../runner
+          t test_backup bash tests/backup/test_backup.sh
+          t checker python3 -I tests/workflows/check_workflows.py
+          t checker_unit python3 -I tests/workflows/test_check_workflows.py
+          t graph python3 -I tests/workflows/test_simulate_graph.py
+          t ytupload python3 -I tests/upload/test_ytupload.py
+          t videolock python3 -I tests/video/test_videolock.py
+          exit $fail

@@ -1,0 +1,43 @@
+name: kv check (temporary namespace)
+# E4, manual only. Checks, LIVE, the Cloudflare KV replies next72h's reader (v10.3) relies on, on a TEMPORARY namespace
+# made for this check (its title must start with n72-test-; ci/kv_live_check.py refuses anything else before writing).
+# Environment kv-test holds a token limited to that namespace; it is deleted with the namespace after the check.
+# Standard library only, no install. The production namespace and its token are never referenced here.
+on:
+  workflow_dispatch:
+    inputs:
+      next72h_ref: { description: "next72h branch with the reader to check", default: "main" }
+permissions: {}
+concurrency: { group: kvcheck, cancel-in-progress: false }
+jobs:
+  kvcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: kv-test
+    permissions:
+      contents: read
+    steps:
+      # Decision K1 (approved 2026-12-10): kv check reads next72h main only. A branch other than main is refused
+      # before anything else; no exception, no other token, no other path.
+      - name: Production branch only (decision K1)
+        env:
+          NEXT72H_REF: ${{ inputs.next72h_ref }}
+        run: '[ "$NEXT72H_REF" = main ] || { echo "STOPPED: kv check reads next72h main only (decision K1)"; exit 1; }'
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: runner
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ahmadkdabbour88/next72h
+          ref: ${{ inputs.next72h_ref }}
+          token: ${{ secrets.NEXT72H_READ_TOKEN }}     # read-only
+          path: n72
+          persist-credentials: false
+      - name: Check
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          KV_TEST_NAMESPACE_ID: ${{ secrets.KV_TEST_NAMESPACE_ID }}
+          KV_TEST_TOKEN: ${{ secrets.KV_TEST_TOKEN }}
+          CF_KV_NAMESPACE_ID_PROD: ${{ secrets.CF_KV_NAMESPACE_ID }}   # an identifier: only compared, never written to
+        run: /usr/bin/python3 -I runner/ci/kv_live_check.py --repo n72

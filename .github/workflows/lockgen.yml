@@ -1,0 +1,112 @@
+name: lockfiles (wrangler, video, pillow)
+# D11-A, manual only. Makes ci/wrangler/package.json + package-lock.json for next72h: every package under wrangler
+# pinned with its integrity hash, so the land job installs exactly these (npm ci --ignore-scripts) and nothing newer.
+# No secret, no token permission, no repository code, no install script. The two files come out as a run artifact;
+# they are reviewed before being committed to next72h (a change that needs approval).
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency: { group: lockgen, cancel-in-progress: false }
+env:
+  WRANGLER_VERSION: 3.114.17     # must equal WRANGLER_VERSION in next72h ci/update.sh
+  PILLOW_VERSION: 13.0.0         # must equal PILLOW_VERSION in next72h ci/update.sh
+jobs:
+  lockfile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Resolve and test the locked install
+        run: |
+          set -eu
+          mkdir -p out && cd out
+          printf '{\n  "private": true,\n  "dependencies": {\n    "wrangler": "%s"\n  }\n}\n' "$WRANGLER_VERSION" > package.json
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund --loglevel=error
+          # the same install the land job will do, from the lockfile only
+          mkdir ../try && cp package.json package-lock.json ../try/ && cd ../try
+          npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
+          v=$(./node_modules/.bin/wrangler --version 2>&1 | tail -1)
+          echo "wrangler --version: $v"
+          case "$v" in *"$WRANGLER_VERSION"*) ;; *) echo "locked install does not run wrangler $WRANGLER_VERSION"; exit 1 ;; esac
+          ./node_modules/.bin/wrangler pages deploy --help > /dev/null
+          cd ../out
+          echo "packages locked: $(grep -c '"integrity"' package-lock.json)"
+          sha256sum package.json package-lock.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wrangler-lockfile
+          path: out/
+          retention-days: 3
+          if-no-files-found: error
+  video:
+    # R4-9, manual only, no secret, no token permission beyond reading this public repository. Resolves the video
+    # job's libraries (ci/video-tools.in) for Python 3.11 on ubuntu-latest, wheels only, into a hash lock; installs
+    # from that lock alone in a throw-away venv to prove it works; pins the model / voice files (ci/video-models.spec)
+    # to commits with their SHA-256; fetches them once more through the same check job make uses. The two files come
+    # out as a run artifact; they are reviewed before being committed to next72h (a change that needs approval).
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with: { python-version: "3.11" }
+      - name: Resolve, lock, prove, pin
+        run: |
+          set -eu
+          mkdir -p out
+          python -m pip install -q --dry-run --ignore-installed --only-binary :all: --report out/report.json -r ci/video-tools.in
+          /usr/bin/python3 -I -S ci/lock_from_report.py out/report.json > out/video-tools.lock
+          echo "packages locked: $(grep -c -- '--hash=sha256:' out/video-tools.lock)"
+          # the same install job make does, from the lock only, in a throw-away venv
+          python -m venv /tmp/try
+          /tmp/try/bin/python -m pip install -q --require-hashes --no-deps --only-binary :all: \
+            --extra-index-url https://download.pytorch.org/whl/cpu -r out/video-tools.lock
+          /tmp/try/bin/python -c "import torch, kokoro, soundfile, PIL, piper, edge_tts, spacy, en_core_web_sm; print('spacy', spacy.__version__, 'model', en_core_web_sm.__version__, 'torch', torch.__version__)"
+          /usr/bin/python3 -I -S ci/fetchmodels.py pin --spec ci/video-models.spec --out out/video-models.tsv
+          /usr/bin/python3 -I -S ci/fetchmodels.py fetch --manifest out/video-models.tsv --root /tmp/m --hf-home /tmp/m/hf
+          echo "model files pinned: $(grep -vc '^#' out/video-models.tsv)"
+          rm -f out/report.json
+          sha256sum out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: video-lockfiles
+          path: out/
+          retention-days: 3
+          if-no-files-found: error
+  pillow:
+    # R4-16, manual only, no secret, no token permission beyond reading this public repository. Locks the one package
+    # the site's build job installs (pillow, no dependencies) for its Python (3.12, ubuntu-latest), wheels only, with
+    # hashes; installs from that lock alone in a throw-away venv to prove it works. The file comes out as a run
+    # artifact; it is reviewed before being committed to next72h as ci/build-tools.lock (a change that needs approval).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with: { python-version: "3.12" }
+      - name: Resolve, lock, prove
+        run: |
+          set -eu
+          mkdir -p out
+          printf 'pillow==%s\n' "$PILLOW_VERSION" > /tmp/build-tools.in
+          python -m pip install -q --dry-run --ignore-installed --no-deps --only-binary :all: --report out/report.json -r /tmp/build-tools.in
+          /usr/bin/python3 -I -S ci/lock_from_report.py out/report.json > out/build-tools.lock
+          [ "$(grep -c -- '--hash=sha256:' out/build-tools.lock)" -ge 1 ] || { echo "no hash in the lock"; exit 1; }
+          python -m venv /tmp/try
+          /tmp/try/bin/python -m pip install -q --require-hashes --no-deps --only-binary :all: -r out/build-tools.lock
+          /tmp/try/bin/python -c "import PIL, sys; assert PIL.__version__ == sys.argv[1], PIL.__version__; print('pillow', PIL.__version__)" "$PILLOW_VERSION"
+          rm -f out/report.json
+          sha256sum out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-tools-lock
+          path: out/
+          retention-days: 3
+          if-no-files-found: error
