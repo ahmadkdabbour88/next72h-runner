@@ -1,0 +1,12 @@
+# R4-9: what job make of video.yml needs (top level). lockgen resolves it for Python 3.11 on ubuntu-latest, wheels only,
+# into a hash lock (ci/lock_from_report.py) that is reviewed and committed to next72h as ci/video-tools.lock.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+kokoro>=0.9.4
+soundfile
+pillow
+piper-tts
+edge-tts
+# misaki (kokoro's English) downloads this spaCy model at run time when it is missing: it is locked here instead.
+# The version must match the spaCy version the lock resolves (lockgen's import check shows it).
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl

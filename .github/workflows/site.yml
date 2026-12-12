@@ -6,25 +6,49 @@ on:
     inputs:
       force_forecast: { description: "force (1/0)", default: "0" }
       cron: { description: "timed run (1/0)", default: "0" }
-permissions:
-  contents: read
-  models: read
+      # R4-8: once, when Cloudflare's list holds no deployment of this workflow yet: accept the earlier ones as known
+      cf_baseline: { description: "accept Cloudflare's earlier deployments as the baseline (1/0)", default: "0" }
+permissions: {}
 concurrency: { group: site, cancel-in-progress: false }
+# S1b (design 3.3): three jobs on three separate machines.
+#   build: runs the bot (agent.run). It holds a READ-ONLY token for next72h and the AI/API keys the bot needs. It holds
+#          NO write token and NO Cloudflare deploy token, so nothing the bot or its libraries do can push or publish.
+#          It hands data/, public/ and its log over as an encrypted artifact (ci/artifact.py), SIGNED with a key pair
+#          made in that job for that run only; the public half is a job output (R4-7): a job that holds ARTIFACT_KEY can
+#          read an artifact but cannot make one another job accepts.
+#   publish: checks the artifact (tag before decryption, same run/attempt/commit, safe extraction) and saves data/ to
+#          GitHub. GitHub write token only (environment github-publish).
+#   deploy: a read-only checkout of exactly the commit publish saved; checks the artifact again and deploys public/.
+#          Cloudflare Pages token only (environment cloudflare-deploy).
+#   record: puts the publish result on main and saves the run's private log. GitHub write token only.
+#   None of the three runs bot code; no job holds both the GitHub write token and a Cloudflare token (R4-6).
+#   post:  health check and IndexNow (bot code) with no secret at all.
 jobs:
-  site:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
+      models: read                                     # GITHUB_MODELS_TOKEN (github.token) for the AI fallback
+    outputs:
+      artifact: ${{ steps.run.outputs.artifact }}
+      orig: ${{ steps.run.outputs.orig }}
+      otree: ${{ steps.run.outputs.otree }}            # R4-7: the tree of orig, bound into the artifact
+      sigpub: ${{ steps.run.outputs.sigpub }}          # R4-7: public half of this job's one-time signing key
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: ahmadkdabbour88/next72h
-          token: ${{ secrets.NEXT72H_TOKEN }}
-          persist-credentials: false        # S1a: the token is not left in .git/config for the bot to read
+          token: ${{ secrets.NEXT72H_READ_TOKEN }}     # read-only: this job can never write to next72h
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with: { python-version: "3.12" }
-      - name: Run
+      - name: Run (build)
+        id: run
         env:
-          PUSH_TOKEN: ${{ secrets.NEXT72H_TOKEN }}     # S1a: ci/update.sh keeps it out of the bot's environment
+          PART: build
+          ARTIFACT_OUT: ${{ runner.temp }}/site-artifact.bin
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}     # ci/update.sh keeps it out of the bot's environment
           EVENT: ${{ github.event.inputs.cron == '1' && 'schedule' || github.event_name }}
           FORCE_FORECAST: ${{ github.event.inputs.force_forecast == '1' && '1' || '' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -40,13 +64,221 @@ jobs:
           API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
           FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
           BALLDONTLIE_KEY: ${{ secrets.BALLDONTLIE_KEY }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
-          CF_KV_TOKEN: ${{ secrets.CF_KV_TOKEN }}
+          CF_KV_READ_TOKEN: ${{ secrets.CF_KV_READ_TOKEN }}   # R4-16: KV read-only; no KV key that can write or delete
+          IMG_UPLOAD_KEY: ${{ secrets.IMG_UPLOAD_KEY }}       # R4-16: AI pictures go through the worker (/api/img/)
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
           CF_BEACON_TOKEN: ${{ secrets.CF_BEACON_TOKEN }}
           AI_PROVIDER: ${{ vars.AI_PROVIDER }}
           AI_MODEL: ${{ vars.AI_MODEL }}
           FORECAST_EVERY_H: ${{ vars.FORECAST_EVERY_H }}
         run: bash ci/update.sh
+      - if: ${{ !cancelled() && steps.run.outputs.artifact == 'yes' }}   # R3-2: also after a failed build (its log)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/site-artifact.bin
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0                        # already compressed and encrypted
+  # R4-6 (review 2026-12-09): land is split so that no job holds both the GitHub write token and the Cloudflare token.
+  publish:                                             # GitHub write token only: checks the build output and saves it
+    needs: build
+    if: ${{ !cancelled() && needs.build.outputs.artifact == 'yes' }}   # R3-2: after a failed build only to keep its log
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: github-publish                        # NEXT72H_TOKEN (fine-grained: contents write on next72h only); main only
+    permissions:
+      actions: read                                    # download this run's artifact
+    outputs:
+      deploy: ${{ steps.run.outputs.deploy }}
+      saved: ${{ steps.run.outputs.saved }}
+      readercommit: ${{ steps.run.outputs.readercommit }}   # Reader v10.3: the verified saved commit (job reader_purge)
+      tree: ${{ steps.run.outputs.tree }}
+      log: ${{ steps.run.outputs.log }}
+      logpub: ${{ steps.run.outputs.logpub }}          # R4-7: signs this job's log hand-over
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ahmadkdabbour88/next72h
+          ref: main                                    # NOT the build job's output (the bot could write it): main,
+                                                       # which ci/update.sh requires to be the commit build worked from
+          token: ${{ secrets.NEXT72H_TOKEN }}
+          persist-credentials: false
+      # R4-7 (item 8): no setup-python here: this job holds a secret and runs no bot code; its helpers use
+      # the runner image's own /usr/bin/python3 (standard library only), so nothing is downloaded into it
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/in
+      - name: Run (publish)
+        id: run
+        env:
+          PART: publish
+          ARTIFACT_IN: ${{ runner.temp }}/in/site-artifact.bin
+          LOG_OUT: ${{ runner.temp }}/site-publish-log.bin
+          BUILD_ORIG: ${{ needs.build.outputs.orig }}
+          BUILD_TREE: ${{ needs.build.outputs.otree }}
+          BUILD_SIGPUB: ${{ needs.build.outputs.sigpub }}   # R4-7: only what job build signed is accepted
+          BUILD_RESULT: ${{ needs.build.result }}     # anything but success: ci/update.sh keeps the log only
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          PUSH_TOKEN: ${{ secrets.NEXT72H_TOKEN }}
+          EVENT: ${{ github.event.inputs.cron == '1' && 'schedule' || github.event_name }}
+        run: bash ci/update.sh
+      - if: ${{ !cancelled() && steps.run.outputs.log == 'yes' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sitelog-publish-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/site-publish-log.bin
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+  # Reader v10.3 (design B, approved 2026-12-10): clears the reader entries decided in the commit job publish SAVED AND
+  # VERIFIED, and still decided on main now. Its own machine, the Cloudflare KV token only (no GitHub write token, no
+  # Pages or deploy token, no AI key); a read-only checkout of main; no install, no setup-python. It runs only when job
+  # publish succeeded and gave a verified commit; anything else clears nothing (the entries stay queued, and the next
+  # run clears them). Safe to re-run: an entry already cleared is not in the queue any more.
+  reader_purge:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.publish.outputs.readercommit != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: reader-purge                          # CF_KV_PURGE_TOKEN (KV write, account-wide, can delete); main only
+    permissions: {}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ahmadkdabbour88/next72h
+          ref: main                                    # main now: it must still hold the verified commit
+          token: ${{ secrets.NEXT72H_READ_TOKEN }}     # read-only
+          fetch-depth: 50                              # the verified commit is a few commits back; not found = nothing cleared
+          persist-credentials: false
+      - name: Clear decided reader entries
+        env:
+          PART: reader_purge
+          READER_COMMIT: ${{ needs.publish.outputs.readercommit }}
+          CF_KV_TOKEN: ${{ secrets.CF_KV_PURGE_TOKEN }}   # R4-16: a name that exists only in environment reader-purge
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}   # ci/update.sh sets CF_ACCOUNT_ID from this name
+        run: |
+          mkdir -p "$RUNNER_TEMP/py" && ln -sf /usr/bin/python3 "$RUNNER_TEMP/py/python"
+          PATH="$RUNNER_TEMP/py:$PATH" bash ci/update.sh
+
+  deploy:                                              # Cloudflare Pages token only: publishes the commit publish saved
+    needs: [build, publish]
+    if: ${{ needs.publish.outputs.deploy == 'yes' }}   # implicit success(): only after a successful save
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: cloudflare-deploy                     # CF_PAGES_TOKEN (Cloudflare Pages: Edit, this account only); main only
+    permissions:
+      actions: read                                    # download this run's artifact
+    outputs:
+      result: ${{ steps.run.outputs.result }}
+      published: ${{ steps.run.outputs.published }}
+      logpub: ${{ steps.run.outputs.logpub }}          # R4-7: signs this job's log hand-over
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ahmadkdabbour88/next72h
+          ref: ${{ needs.publish.outputs.saved }}      # exactly the commit publish saved (ci/update.sh checks it and its tree)
+          token: ${{ secrets.NEXT72H_READ_TOKEN }}     # read-only: this job can never write to GitHub
+          persist-credentials: false
+      # R4-7 (item 8): no setup-python here: this job holds a secret and runs no bot code; its helpers use
+      # the runner image's own /usr/bin/python3 (standard library only), so nothing is downloaded into it
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/in
+      - name: Run (deploy)
+        id: run
+        env:
+          PART: deploy
+          ARTIFACT_IN: ${{ runner.temp }}/in/site-artifact.bin
+          LOG_OUT: ${{ runner.temp }}/site-deploy-log.bin
+          BUILD_ORIG: ${{ needs.build.outputs.orig }}
+          BUILD_TREE: ${{ needs.build.outputs.otree }}
+          BUILD_SIGPUB: ${{ needs.build.outputs.sigpub }}   # R4-7: only what job build signed is accepted
+          SAVED_COMMIT: ${{ needs.publish.outputs.saved }}
+          SAVED_TREE: ${{ needs.publish.outputs.tree }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_PAGES_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EVENT: ${{ github.event.inputs.cron == '1' && 'schedule' || github.event_name }}
+          CF_BASELINE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.cf_baseline == '1' && '1' || '0' }}
+        run: bash ci/update.sh
+      - if: ${{ !cancelled() && steps.run.outputs.log == 'yes' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sitelog-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/site-deploy-log.bin
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+  record:                                              # GitHub write token only: the publish record and the private log
+    needs: [build, publish, deploy]
+    if: ${{ !cancelled() && needs.publish.outputs.log == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: github-publish
+    permissions:
+      actions: read                                    # download the two log hand-overs of this run
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ahmadkdabbour88/next72h
+          ref: main
+          token: ${{ secrets.NEXT72H_TOKEN }}
+          persist-credentials: false
+      # R4-7 (item 8): no setup-python here: this job holds a secret and runs no bot code; its helpers use
+      # the runner image's own /usr/bin/python3 (standard library only), so nothing is downloaded into it
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sitelog-publish-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/in
+      - if: ${{ needs.publish.outputs.deploy == 'yes' }}
+        continue-on-error: true                        # a deploy that left no log is still recorded (as failed)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sitelog-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/in
+      - name: Run (record)
+        env:
+          PART: record
+          PUBLISH_LOG_IN: ${{ runner.temp }}/in/site-publish-log.bin
+          DEPLOY_LOG_IN: ${{ runner.temp }}/in/site-deploy-log.bin
+          DEPLOY_ASKED: ${{ needs.publish.outputs.deploy }}
+          DEPLOY_RESULT: ${{ needs.deploy.outputs.result }}
+          DEPLOY_JOB: ${{ needs.deploy.result }}
+          BUILD_ORIG: ${{ needs.build.outputs.orig }}
+          BUILD_TREE: ${{ needs.build.outputs.otree }}
+          PUBLISH_LOG_PUB: ${{ needs.publish.outputs.logpub }}   # R4-7: each log only with its own job's key
+          DEPLOY_LOG_PUB: ${{ needs.deploy.outputs.logpub }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          PUSH_TOKEN: ${{ secrets.NEXT72H_TOKEN }}
+        run: bash ci/update.sh
+  post:
+    needs: [publish, deploy, record]
+    # R4-6: health check after the land jobs ran, whether they succeeded or failed; not when the run was cancelled and
+    # not when publish never ran (a skipped build)
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.publish.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ahmadkdabbour88/next72h
+          token: ${{ secrets.NEXT72H_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with: { python-version: "3.12" }
+      - name: Health check and IndexNow (no secrets)
+        env:
+          PUBLISHED: ${{ needs.deploy.outputs.published }}
+        run: |
+          if python -m agent.health > /tmp/health.log 2> /tmp/health.err; then echo "health ok"; else echo "health check FAILED"; exit 1; fi
+          if [ "$PUBLISHED" = yes ]; then
+            if python -m agent.indexnow > /tmp/indexnow.log 2> /tmp/indexnow.err; then echo "IndexNow sent"; else echo "IndexNow failed"; fi
+          fi

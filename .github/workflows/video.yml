@@ -1,4 +1,27 @@
 name: video
+# S4b: two jobs on two machines. The video scripts and the libraries they install (torch, kokoro, piper, edge-tts...)
+# run in job make, which never holds the write token: a library could read any process's start-up environment
+# (/proc/<pid>/environ). Job make hands its results to job push as an encrypted artifact (ci/artifact.py --kind video),
+# signed with a key pair made in job make for this run only (R4-7: its public half is a job output, so a job that
+# holds VIDEO_ARTIFACT_KEY can read the hand-over but cannot make one that push or upload accept). Job push holds the write token, runs no video script and installs nothing.
+# R4-9: code that runs in a job can read EVERY secret that job references (from the runner's own memory), whichever step
+# names it. So job make, which runs the third-party libraries, no longer holds VIDEO_ARTIFACT_KEY: job prep (standard
+# library only) gives it a public key for this run only; push and upload work the hand-over key out again from
+# VIDEO_ARTIFACT_KEY and make's output ephpub. make still holds READ_TOKEN (read-only) and the free AI keys, because the
+# same scripts write the text and render the video. Libraries come from a hash lock and models from a pinned, hashed
+# manifest (next72h ci/video-tools.lock, ci/video-models.tsv, made by lockgen.yml and reviewed).
+# R4-10 (review of R4-9):
+#  * Re-runs: every consumer checks the attempt that PRODUCED what it takes (needs.prep.outputs.tattempt,
+#    needs.make.outputs.attempt), so "Re-run failed jobs" works: jobs not re-run keep their outputs and artifacts.
+#  * Test mode: input next72h_ref other than main runs that next72h branch in environment video-test (its own keys);
+#    everything it pushes goes to test-video/... branches, nothing is uploaded or recorded.
+#  * upload runs only after push saved the result to its branch, and sends only a result folder with the digest push
+#    showed in its summary (what the person approving watched on that branch).
+#  * make holds fewer keys: Mistral (not used: AI_USE_MISTRAL is not set) and OpenRouter are gone.
+# R4-11 (option B, temporary, removed by a separate clean-up patch after the phase-3 tests): test mode (next72h_ref other
+# than main) reads and writes ONLY the temporary private repository ahmadkdabbour88/next72h-r410-test, with test tokens
+# only (N72T_READ_TOKEN in environment video-test-read, N72T_WRITE_TOKEN in environment video-test); production keeps
+# ahmadkdabbour88/next72h and its own tokens. ci/video.sh also refuses an origin that does not match the mode.
 on:
   workflow_dispatch:
     inputs:
@@ -9,23 +32,72 @@ on:
       style: { description: "style", default: "" }
       upload: { description: "upload (1/0)", default: "0" }
       only: { description: "only", default: "" }
-permissions:
-  contents: read
-concurrency: { group: "video-${{ inputs.mode }}-${{ inputs.gold }}-${{ inputs.custom }}-${{ inputs.preset }}", cancel-in-progress: false }
+      next72h_ref: { description: "next72h branch (main = production; any other = test mode, test-video/ branches only)", default: "main" }
+permissions: {}
+concurrency: { group: "video-${{ inputs.next72h_ref }}-${{ inputs.mode }}-${{ inputs.gold }}-${{ inputs.custom }}-${{ inputs.preset }}", cancel-in-progress: false }
 jobs:
-  video:
+  prep:                                                # R4-9: the hand-over key stays here, never in job make
+    environment: ${{ inputs.next72h_ref == 'main' && 'video-key' || 'video-test' }}   # R4-10: the key only in an environment
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 5
+    permissions:
+      contents: read                                   # check out THIS (public) workflow repository: ci/artifact.py
+    outputs:
+      tpub: ${{ steps.key.outputs.tpub }}
+      tattempt: ${{ steps.key.outputs.tattempt }}      # R4-10: the attempt this key belongs to
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          repository: ahmadkdabbour88/next72h
-          token: ${{ secrets.NEXT72H_TOKEN }}
+          persist-credentials: false
+      - name: Public key for this run's hand-over
+        id: key
+        env:
+          ARTIFACT_KEY: ${{ secrets.VIDEO_ARTIFACT_KEY }}
+        run: |
+          set -eu
+          p=$(/usr/bin/python3 -I -S ci/artifact.py tpub --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --repo "$GITHUB_REPOSITORY")
+          [ ${#p} = 44 ] || { echo "no hand-over key"; exit 1; }
+          echo "tpub=$p" >> "$GITHUB_OUTPUT"
+          echo "tattempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+  make:
+    needs: prep
+    # R4-11 (option B): test mode reads the temporary test repository with its own read token, kept in environment
+    # video-test-read (test branches only); production keeps environment read-main (main only, no secret of its own)
+    environment: ${{ inputs.next72h_ref == 'main' && 'read-main' || 'video-test-read' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions: {}
+    outputs:
+      artifact: ${{ steps.run.outputs.artifact }}
+      orig: ${{ steps.run.outputs.orig }}
+      otree: ${{ steps.run.outputs.otree }}            # R4-7: the tree of orig, bound into the artifact
+      sigpub: ${{ steps.run.outputs.sigpub }}          # R4-7: public half of this job's one-time signing key
+      ephpub: ${{ steps.run.outputs.ephpub }}          # R4-9: public half of this job's one-time hand-over key
+      attempt: ${{ steps.run.outputs.attempt }}        # R4-10: the attempt that produced the hand-over
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ inputs.next72h_ref == 'main' && 'ahmadkdabbour88/next72h' || 'ahmadkdabbour88/next72h-r410-test' }}   # R4-11
+          ref: ${{ inputs.next72h_ref }}               # R4-10: main, or the branch under test
+          token: ${{ inputs.next72h_ref == 'main' && secrets.NEXT72H_READ_TOKEN || secrets.N72T_READ_TOKEN }}   # read-only, never the write token
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with: { python-version: "3.11" }
-      - name: Run
+      - name: Install tools (no secrets in this step)
         env:
-          PUSH_URL: https://x-access-token:${{ secrets.NEXT72H_TOKEN }}@github.com/ahmadkdabbour88/next72h.git
+          VIDEO_PART: tools
+          MODE: ${{ inputs.mode }}
+        run: bash ci/video.sh
+      - name: Run (make)
+        id: run
+        env:
+          VIDEO_PART: make
+          VIDEO_SKIP_TOOLS: "1"
+          READ_TOKEN: ${{ inputs.next72h_ref == 'main' && secrets.NEXT72H_READ_TOKEN || secrets.N72T_READ_TOKEN }}   # fetches the shorts log only
+          TRANSPORT_PUB: ${{ needs.prep.outputs.tpub }}  # R4-9: encrypts to this; never holds VIDEO_ARTIFACT_KEY
+          VIDEO_TEST: ${{ inputs.next72h_ref != 'main' && '1' || '0' }}
+          NEXT72H_REF: ${{ inputs.next72h_ref }}
+          ARTIFACT_OUT: ${{ runner.temp }}/video-artifact.bin
           MODE: ${{ inputs.mode }}
           GOLD_MODE: ${{ inputs.gold }}
           TIKO_CUSTOM: ${{ inputs.custom }}
@@ -33,15 +105,132 @@ jobs:
           TIKO_STYLE: ${{ inputs.style }}
           SHORTS_UPLOAD: ${{ inputs.upload }}
           SHORTS_ONLY: ${{ inputs.only }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # R4-13 (decision W4): production service keys for main ONLY; a test run gets none (ci/video.sh refuses them)
+          GEMINI_API_KEY: ${{ inputs.next72h_ref == 'main' && secrets.GEMINI_API_KEY || '' }}
+          CEREBRAS_API_KEY: ${{ inputs.next72h_ref == 'main' && secrets.CEREBRAS_API_KEY || '' }}
+          GROQ_API_KEY: ${{ inputs.next72h_ref == 'main' && secrets.GROQ_API_KEY || '' }}
+          # R4-10: no MISTRAL_API_KEY (agent/llm.py skips Mistral unless AI_USE_MISTRAL is set) and no OPENROUTER_API_KEY
+          # (the last fallback; an account that can hold paid credit): two keys fewer for the third-party code to read
+          # R4-6: NO YouTube key here: job make renders and writes out/upload.json; job upload sends it
+          PEXELS_API_KEY: ${{ inputs.next72h_ref == 'main' && secrets.PEXELS_API_KEY || '' }}
+          CF_AI_TOKEN: ${{ inputs.next72h_ref == 'main' && secrets.CF_AI_TOKEN || '' }}
+          CF_ACCOUNT_ID: ${{ inputs.next72h_ref == 'main' && secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
+        run: bash ci/video.sh
+      - if: ${{ !cancelled() && steps.run.outputs.artifact == 'yes' }}   # R3-2: also after a failed make (its log)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: video-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/video-artifact.bin
+          retention-days: 1                            # a "Re-run failed jobs" of push or upload must come within a day
+          if-no-files-found: error
+  push:
+    needs: [prep, make]
+    if: ${{ !cancelled() && needs.make.outputs.artifact == 'yes' }}   # R3-2: after a failed make only to keep its log
+    environment: ${{ inputs.next72h_ref == 'main' && 'github-publish' || 'video-test' }}   # R4-6 / R4-10
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read                                    # download this run's artifact
+    outputs:
+      pushed: ${{ steps.push.outputs.pushed }}         # R4-10: upload runs only after the result is on its branch
+      outdigest: ${{ steps.push.outputs.outdigest }}   # R4-10: what the person approving watched
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ${{ inputs.next72h_ref == 'main' && 'ahmadkdabbour88/next72h' || 'ahmadkdabbour88/next72h-r410-test' }}   # R4-11
+          ref: ${{ inputs.next72h_ref }}               # ci/ of main (production) or of the branch under test: never
+                                                       # anything job make could have written (its token is read-only)
+          token: ${{ inputs.next72h_ref == 'main' && secrets.NEXT72H_READ_TOKEN || secrets.N72T_WRITE_TOKEN }}   # R4-11: test mode: the test write token of environment video-test (test repository only)
+          persist-credentials: false
+      # R4-7 (item 8): no setup-python here: this job holds a secret and runs no bot code; its helpers use
+      # the runner image's own /usr/bin/python3 (standard library only), so nothing is downloaded into it
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: video-${{ github.run_id }}-${{ needs.make.outputs.attempt }}   # R4-10: made in make's attempt
+          path: ${{ runner.temp }}/in
+      - name: Run (push)
+        id: push
+        env:
+          VIDEO_PART: push
+          ARTIFACT_IN: ${{ runner.temp }}/in/video-artifact.bin
+          BUILD_ORIG: ${{ needs.make.outputs.orig }}
+          BUILD_TREE: ${{ needs.make.outputs.otree }}
+          BUILD_SIGPUB: ${{ needs.make.outputs.sigpub }}    # R4-7: only what job make signed is accepted
+          BUILD_EPHPUB: ${{ needs.make.outputs.ephpub }}    # R4-9: the hand-over key of this run, with VIDEO_ARTIFACT_KEY
+          BUILD_ATTEMPT: ${{ needs.make.outputs.attempt }}  # R4-10: the attempt that produced the hand-over
+          BUILD_TATTEMPT: ${{ needs.prep.outputs.tattempt }}  # R4-10: the attempt of prep's key
+          VIDEO_TEST: ${{ inputs.next72h_ref != 'main' && '1' || '0' }}
+          NEXT72H_REF: ${{ inputs.next72h_ref }}
+          MAKE_RESULT: ${{ needs.make.result }}       # anything but success: ci/video.sh keeps the log only
+          ARTIFACT_KEY: ${{ secrets.VIDEO_ARTIFACT_KEY }}
+          PUSH_TOKEN: ${{ inputs.next72h_ref == 'main' && secrets.NEXT72H_TOKEN || secrets.N72T_WRITE_TOKEN }}   # ci/video.sh keeps it out of the exported environment
+          MODE: ${{ inputs.mode }}
+          GOLD_MODE: ${{ inputs.gold }}
+          TIKO_CUSTOM: ${{ inputs.custom }}
+          TIKO_PRESET: ${{ inputs.preset }}
+        run: bash ci/video.sh
+  # R4-6 (review 2026-12-09): the upload to YouTube is its own job. Environment youtube has a required reviewer: every
+  # upload waits for a person's approval. It holds only the YouTube keys and the video hand-over key: no GitHub write or
+  # read token for next72h, no Cloudflare key. It runs no video library and installs nothing: ci/ytupload.py of THIS
+  # repository (standard library only, with its exact copy of next72h's ci/artifact.py), on the runner's own python3.
+  upload:
+    needs: [prep, make, push]
+    # R4-10: production only; implicit success() of prep, make AND push; the result is on its branch (pushed) and push
+    # showed its digest: the reviewer of environment youtube watches that branch before approving
+    if: ${{ inputs.upload == '1' && inputs.next72h_ref == 'main' && needs.make.outputs.artifact == 'yes' && needs.push.outputs.pushed == 'yes' && needs.push.outputs.outdigest != '' }}
+    environment: youtube
+    # R4-8: one upload job at a time across all runs. GitHub keeps at most ONE waiting job per group: a third run's
+    # upload replaces (cancels) the one waiting; that cancels an upload, never doubles one. The real guard against a
+    # second upload of the same short is ci/ytupload.py reading the channel right before each short.
+    concurrency: { group: youtube-upload, cancel-in-progress: false }
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read                                    # download this run's artifact
+      contents: read                                   # check out THIS (public) workflow repository: ci/ytupload.py
+    outputs:
+      uploaded: ${{ steps.up.outputs.uploaded }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false                   # the runner repository itself, at this run's commit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: video-${{ github.run_id }}-${{ needs.make.outputs.attempt }}   # R4-10: made in make's attempt
+          path: ${{ runner.temp }}/in
+      - name: Upload (YouTube only)
+        id: up
+        env:
+          ARTIFACT_KEY: ${{ secrets.VIDEO_ARTIFACT_KEY }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
-          CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ARTIFACT_IN: ${{ runner.temp }}/in/video-artifact.bin
+          BUILD_ORIG: ${{ needs.make.outputs.orig }}
+          BUILD_TREE: ${{ needs.make.outputs.otree }}
+          BUILD_SIGPUB: ${{ needs.make.outputs.sigpub }}    # R4-7: only what job make signed is uploaded
+          BUILD_EPHPUB: ${{ needs.make.outputs.ephpub }}    # R4-9
+          BUILD_ATTEMPT: ${{ needs.make.outputs.attempt }}  # R4-10
+          BUILD_TATTEMPT: ${{ needs.prep.outputs.tattempt }}  # R4-10
+          OUT_DIGEST: ${{ needs.push.outputs.outdigest }}   # R4-10: exactly what was approved
+        run: /usr/bin/python3 -I -S ci/ytupload.py --in "$ARTIFACT_IN" --run-id "$GITHUB_RUN_ID" --attempt "$BUILD_ATTEMPT" --transport-attempt "$BUILD_TATTEMPT" --current-attempt "$GITHUB_RUN_ATTEMPT" --orig "$BUILD_ORIG" --tree "$BUILD_TREE" --repo "$GITHUB_REPOSITORY" --sign-pub "$BUILD_SIGPUB" --transport-eph "$BUILD_EPHPUB" --out-digest "$OUT_DIGEST"
+  record_uploads:                                      # the ids job upload sent, into the shorts log (never sent twice)
+    needs: [make, push, upload]
+    if: ${{ !cancelled() && inputs.next72h_ref == 'main' && needs.upload.result != 'skipped' && needs.upload.outputs.uploaded != '' && needs.upload.outputs.uploaded != '[]' }}
+    environment: github-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: ahmadkdabbour88/next72h
+          ref: main
+          token: ${{ secrets.NEXT72H_TOKEN }}
+          persist-credentials: false
+      - name: Record the uploads
+        env:
+          VIDEO_PART: record_uploads
+          UPLOADED: ${{ needs.upload.outputs.uploaded }}
+          PUSH_TOKEN: ${{ secrets.NEXT72H_TOKEN }}
         run: bash ci/video.sh

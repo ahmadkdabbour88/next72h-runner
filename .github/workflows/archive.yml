@@ -50,6 +50,7 @@ env:
   GIT_LFS_SKIP_SMUDGE: "1"
 jobs:
   archive:
+    environment: archive                               # M3: the archive keys live in this environment (main only)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
