@@ -261,6 +261,70 @@ class Lock(unittest.TestCase):
                 L.lock_lines(r)
 
 
+class LockFallback(unittest.TestCase):
+    """A mirror that lists a wheel without its hash (download.pytorch.org: Jinja2 3.1.6): the hash comes from a
+    PyPI-only report of exactly that name and version, and from nowhere else."""
+    J = "https://download.pytorch.org/whl/jinja2-3.1.6-py3-none-any.whl"
+    JP = "https://files.pythonhosted.org/packages/x/jinja2-3.1.6-py3-none-any.whl"
+
+    def main_report(self):
+        return report(item(), item("Jinja2", "3.1.6", self.J, ""))
+
+    def test_missing_lists_only_the_hashless(self):
+        self.assertEqual(L.missing(self.main_report()), ["Jinja2==3.1.6"])
+        self.assertEqual(L.missing(report(item())), [])
+
+    def test_missing_refuses_a_hashless_direct_url(self):
+        with self.assertRaises(L.Bad):
+            L.missing(report(item("en_core_web_sm", "3.8.0", "https://github.com/x/m-3.8.0-py3-none-any.whl", "", True)))
+
+    def test_hash_taken_from_pypi_for_same_name_and_version(self):
+        fb = L.pypi_hashes(report(item("jinja2", "3.1.6", self.JP, "e" * 64)))
+        self.assertEqual(L.lock_lines(self.main_report(), fb),
+                         ["Jinja2==3.1.6 --hash=sha256:" + "e" * 64, "torch==2.5.1 --hash=sha256:" + "c" * 64])
+
+    def test_no_fallback_still_refused(self):
+        with self.assertRaises(L.Bad):
+            L.lock_lines(self.main_report())
+
+    def test_other_version_in_pypi_does_not_count(self):
+        fb = L.pypi_hashes(report(item("Jinja2", "3.1.5", self.JP, "e" * 64)))
+        with self.assertRaises(L.Bad):
+            L.lock_lines(self.main_report(), fb)
+
+    def test_pypi_report_must_be_hashed_https_wheels(self):
+        for bad in (item("Jinja2", "3.1.6", self.JP, ""), item("Jinja2", "3.1.6", "http://x/jinja2-3.1.6-py3-none-any.whl"),
+                    item("Jinja2", "3.1.6", "https://x/jinja2-3.1.6.tar.gz")):
+            with self.subTest(bad=bad), self.assertRaises(L.Bad):
+                L.pypi_hashes(report(bad))
+
+    def test_fallback_never_replaces_a_hash_the_report_has(self):
+        fb = L.pypi_hashes(report(item("torch", "2.5.1", self.JP.replace("jinja2-3.1.6", "torch-2.5.1"), "f" * 64)))
+        self.assertIn("torch==2.5.1 --hash=sha256:" + "c" * 64, L.lock_lines(report(item()), fb))
+
+    def test_cli(self):
+        d = tempfile.mkdtemp(prefix="t-lfr-")
+        try:
+            a, b = os.path.join(d, "a.json"), os.path.join(d, "b.json")
+            json.dump(self.main_report(), open(a, "w"))
+            json.dump(report(item("Jinja2", "3.1.6", self.JP, "e" * 64)), open(b, "w"))
+            out = io.StringIO()
+            old, sys.stdout = sys.stdout, out
+            try:
+                self.assertEqual(L.main(["--missing", a]), 0)
+                self.assertEqual(L.main([a, b]), 0)
+            finally:
+                sys.stdout = old
+            self.assertIn("Jinja2==3.1.6\n", out.getvalue())
+            self.assertIn("Jinja2==3.1.6 --hash=sha256:" + "e" * 64, out.getvalue())
+            with self.assertRaises(L.Bad):
+                L.main([a])
+            with self.assertRaises(L.Bad):
+                L.main(["--bogus", a])
+        finally:
+            shutil.rmtree(d)
+
+
 class Copy(unittest.TestCase):
     def test_fetchmodels_is_an_exact_copy_of_next72hs(self):
         nd = os.environ.get("NEXT72H_DIR")
