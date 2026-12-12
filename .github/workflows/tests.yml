@@ -46,6 +46,9 @@ jobs:
           RUNNER_DIR: ${{ github.workspace }}/runner
         run: |
           set -u; fail=0
+          # the suites set GITHUB_ACTIONS themselves where a case needs it (D11/R4-7 cases): the runner's own
+          # GITHUB_ACTIONS=true would otherwise turn every case into "on GitHub" (no unlocked deploy, work folder kept)
+          unset GITHUB_ACTIONS
           t() { echo "::group::$1"; shift; "$@" || fail=1; echo "::endgroup::"; }
           cmp runner/ci/artifact.py n72/ci/artifact.py && cmp runner/ci/fetchmodels.py n72/ci/fetchmodels.py || fail=1
           cd n72
