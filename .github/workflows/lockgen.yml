@@ -58,7 +58,17 @@ jobs:
           set -eu
           mkdir -p out
           python -m pip install -q --dry-run --ignore-installed --only-binary :all: --report out/report.json -r ci/video-tools.in
-          /usr/bin/python3 -I -S ci/lock_from_report.py out/report.json > out/video-tools.lock
+          # a mirror may list a wheel without its hash (download.pytorch.org: Jinja2 3.1.6): those exact versions are
+          # resolved once more from PyPI alone, and only their sha256 is taken from that report
+          /usr/bin/python3 -I -S ci/lock_from_report.py --missing out/report.json > out/missing.txt
+          if [ -s out/missing.txt ]; then
+            echo "no hash from the mirror, taken from PyPI: $(tr '\n' ' ' < out/missing.txt)"
+            python -m pip install -q --dry-run --ignore-installed --no-deps --only-binary :all: \
+              --index-url https://pypi.org/simple --report out/report-pypi.json -r out/missing.txt
+            /usr/bin/python3 -I -S ci/lock_from_report.py out/report.json out/report-pypi.json > out/video-tools.lock
+          else
+            /usr/bin/python3 -I -S ci/lock_from_report.py out/report.json > out/video-tools.lock
+          fi
           echo "packages locked: $(grep -c -- '--hash=sha256:' out/video-tools.lock)"
           # the same install job make does, from the lock only, in a throw-away venv
           python -m venv /tmp/try
@@ -68,7 +78,7 @@ jobs:
           /usr/bin/python3 -I -S ci/fetchmodels.py pin --spec ci/video-models.spec --out out/video-models.tsv
           /usr/bin/python3 -I -S ci/fetchmodels.py fetch --manifest out/video-models.tsv --root /tmp/m --hf-home /tmp/m/hf
           echo "model files pinned: $(grep -vc '^#' out/video-models.tsv)"
-          rm -f out/report.json
+          rm -f out/report.json out/report-pypi.json out/missing.txt
           sha256sum out/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

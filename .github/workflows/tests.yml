@@ -10,9 +10,7 @@ permissions: {}
 concurrency: { group: tests, cancel-in-progress: false }
 jobs:
   tests:
-    # R4-11 (option B): a branch other than main is read from the temporary test repository, with the test read token of
-    # environment video-test-read (test branches only); main from next72h, environment read-main (no secret of its own)
-    environment: ${{ inputs.next72h_ref == 'main' && 'read-main' || 'video-test-read' }}
+    environment: read-main                             # main only, no secret of its own (6.1: the R4-11 test read path is gone)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -24,9 +22,9 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          repository: ${{ inputs.next72h_ref == 'main' && 'ahmadkdabbour88/next72h' || 'ahmadkdabbour88/next72h-r410-test' }}   # R4-11
+          repository: ahmadkdabbour88/next72h
           ref: ${{ inputs.next72h_ref }}
-          token: ${{ inputs.next72h_ref == 'main' && secrets.NEXT72H_READ_TOKEN || secrets.N72T_READ_TOKEN }}   # read-only
+          token: ${{ secrets.NEXT72H_READ_TOKEN }}     # read-only
           path: n72
           persist-credentials: false
       - name: ShellCheck
@@ -49,15 +47,22 @@ jobs:
           t() { echo "::group::$1"; shift; "$@" || fail=1; echo "::endgroup::"; }
           cmp runner/ci/artifact.py n72/ci/artifact.py && cmp runner/ci/fetchmodels.py n72/ci/fetchmodels.py || fail=1
           cd n72
-          t run_tests bash tests/ci/run_tests.sh
           t test_video bash tests/ci/test_video.sh
           for f in test_artifact.py test_runlog.py test_secretscan.py test_secretscan_1b.py test_maskreg.py test_d14.py test_inventory.py; do
             t "$f" python3 -I "tests/ci/$f"; done
           cd ../runner
-          t test_backup bash tests/backup/test_backup.sh
+          # test_backup.sh sets GITHUB_ACTIONS itself where a case needs it; inherited, every case would keep its work
+          # folder in RUNNER_TEMP (the GitHub behaviour). test_video.sh expects the runner's value and keeps it.
+          t test_backup env -u GITHUB_ACTIONS bash tests/backup/test_backup.sh
           t checker python3 -I tests/workflows/check_workflows.py
           t checker_unit python3 -I tests/workflows/test_check_workflows.py
           t graph python3 -I tests/workflows/test_simulate_graph.py
           t ytupload python3 -I tests/upload/test_ytupload.py
           t videolock python3 -I tests/video/test_videolock.py
+          cd ../n72
+          # run_tests.sh is written for root (H2 cases create, isolate and delete the user n72deploy under /var/lib):
+          # sudo with a clean environment (only PATH kept), as it runs off GitHub. That also drops the runner's
+          # GITHUB_ACTIONS=true, which run_tests.sh sets itself in the cases that need it (D11, R4-7, H2).
+          # It runs last: as root it leaves root-owned files in /tmp (e.g. /tmp/clog) the other suites cannot remove.
+          t run_tests sudo -n env "PATH=$PATH" bash tests/ci/run_tests.sh
           exit $fail
