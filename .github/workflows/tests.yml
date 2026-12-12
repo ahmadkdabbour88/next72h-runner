@@ -49,10 +49,6 @@ jobs:
           t() { echo "::group::$1"; shift; "$@" || fail=1; echo "::endgroup::"; }
           cmp runner/ci/artifact.py n72/ci/artifact.py && cmp runner/ci/fetchmodels.py n72/ci/fetchmodels.py || fail=1
           cd n72
-          # run_tests.sh is written for root (H2 cases create, isolate and delete the user n72deploy under /var/lib):
-          # sudo with a clean environment (only PATH kept), as it runs off GitHub. That also drops the runner's
-          # GITHUB_ACTIONS=true, which run_tests.sh sets itself in the cases that need it (D11, R4-7, H2).
-          t run_tests sudo -n env "PATH=$PATH" bash tests/ci/run_tests.sh
           t test_video bash tests/ci/test_video.sh
           for f in test_artifact.py test_runlog.py test_secretscan.py test_secretscan_1b.py test_maskreg.py test_d14.py test_inventory.py; do
             t "$f" python3 -I "tests/ci/$f"; done
@@ -65,4 +61,10 @@ jobs:
           t graph python3 -I tests/workflows/test_simulate_graph.py
           t ytupload python3 -I tests/upload/test_ytupload.py
           t videolock python3 -I tests/video/test_videolock.py
+          cd ../n72
+          # run_tests.sh is written for root (H2 cases create, isolate and delete the user n72deploy under /var/lib):
+          # sudo with a clean environment (only PATH kept), as it runs off GitHub. That also drops the runner's
+          # GITHUB_ACTIONS=true, which run_tests.sh sets itself in the cases that need it (D11, R4-7, H2).
+          # It runs last: as root it leaves root-owned files in /tmp (e.g. /tmp/clog) the other suites cannot remove.
+          t run_tests sudo -n env "PATH=$PATH" bash tests/ci/run_tests.sh
           exit $fail
