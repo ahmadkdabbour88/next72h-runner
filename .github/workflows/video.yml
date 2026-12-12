@@ -87,6 +87,8 @@ jobs:
         env:
           VIDEO_PART: tools
           MODE: ${{ inputs.mode }}
+          VIDEO_TEST: ${{ inputs.next72h_ref != 'main' && '1' || '0' }}   # LF6: the R4-11 repository check runs here too
+          NEXT72H_REF: ${{ inputs.next72h_ref }}
         run: bash ci/video.sh
       - name: Run (make)
         id: run

@@ -575,9 +575,13 @@ def check_all(wfdir, inventory):
                    if (st.get("uses") or "").startswith("actions/checkout@")]
         res("R4-10", mk_refs == ["${{ inputs.next72h_ref }}"], "video.yml job make: checks out the input branch")
         test_expr = "${{ inputs.next72h_ref != 'main' && '1' || '0' }}"
-        for jid, env in (("make", menv), ("push", penv)):
-            res("R4-10", norm_ws(env.get("VIDEO_TEST")) == test_expr and env.get("NEXT72H_REF") == "${{ inputs.next72h_ref }}",
-                "video.yml job %s: told test mode and the branch (VIDEO_TEST, NEXT72H_REF)" % jid)
+        for jid, job in (("make", mk), ("push", pu)):
+            # LF6: every step that runs ci/video.sh (the R4-11 repository check runs in each), not only one of them
+            vs = [st for st in job.get("steps") or [] if "ci/video.sh" in str(st.get("run") or "")]
+            res("R4-10", bool(vs) and all(norm_ws((st.get("env") or {}).get("VIDEO_TEST")) == test_expr
+                                          and (st.get("env") or {}).get("NEXT72H_REF") == "${{ inputs.next72h_ref }}"
+                                          for st in vs),
+                "video.yml job %s: every ci/video.sh step told test mode and the branch (VIDEO_TEST, NEXT72H_REF)" % jid)
         res("R4-10", penv.get("BUILD_ATTEMPT") == "${{ needs.make.outputs.attempt }}"
             and penv.get("BUILD_TATTEMPT") == "${{ needs.prep.outputs.tattempt }}",
             "video.yml job push: checks the attempts that produced the hand-over and the key")
