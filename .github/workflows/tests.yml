@@ -52,7 +52,9 @@ jobs:
           t() { echo "::group::$1"; shift; "$@" || fail=1; echo "::endgroup::"; }
           cmp runner/ci/artifact.py n72/ci/artifact.py && cmp runner/ci/fetchmodels.py n72/ci/fetchmodels.py || fail=1
           cd n72
-          t run_tests bash tests/ci/run_tests.sh
+          # run_tests.sh is written for root (H2 cases create, isolate and delete the user n72deploy under /var/lib):
+          # sudo with a clean environment (only PATH kept), as it runs off GitHub
+          t run_tests sudo -n env "PATH=$PATH" bash tests/ci/run_tests.sh
           t test_video bash tests/ci/test_video.sh
           for f in test_artifact.py test_runlog.py test_secretscan.py test_secretscan_1b.py test_maskreg.py test_d14.py test_inventory.py; do
             t "$f" python3 -I "tests/ci/$f"; done
