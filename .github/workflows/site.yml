@@ -70,6 +70,8 @@ jobs:
           IMG_UPLOAD_KEY: ${{ secrets.IMG_UPLOAD_KEY }}       # R4-16: AI pictures go through the worker (/api/img/)
           CF_AI_TOKEN: ${{ secrets.CF_AI_TOKEN }}
           CF_BEACON_TOKEN: ${{ secrets.CF_BEACON_TOKEN }}
+          CMC_API_KEY: ${{ secrets.CMC_API_KEY }}            # 14 Dec 2026: crypto prices (CoinMarketCap free Basic, commercial use)
+          METALCHARTS_API_KEY: ${{ secrets.METALCHARTS_API_KEY }}   # 14 Dec 2026: metal prices (metalcharts.org free tier)
           AI_PROVIDER: ${{ vars.AI_PROVIDER }}
           AI_MODEL: ${{ vars.AI_MODEL }}
           FORECAST_EVERY_H: ${{ vars.FORECAST_EVERY_H }}
