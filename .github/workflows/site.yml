@@ -78,6 +78,7 @@ jobs:
           AI_PROVIDER: ${{ vars.AI_PROVIDER }}
           AI_MODEL: ${{ vars.AI_MODEL }}
           FORECAST_EVERY_H: ${{ vars.FORECAST_EVERY_H }}
+          LOCAL_LANGUAGETOOL: "1"                             # 21 Dec 2026: LanguageTool on this machine on news runs (ci/update.sh, sha256-locked)
         run: bash ci/update.sh
       - if: ${{ !cancelled() && steps.run.outputs.artifact == 'yes' }}   # R3-2: also after a failed build (its log)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
